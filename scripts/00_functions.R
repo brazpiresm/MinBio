@@ -1,6 +1,6 @@
 ##============================================================================##
 ## 00_functions.R
-## (Required to run the other scripts)
+## Shared utility functions used across richness and abundance meta-analysis scripts
 ##============================================================================##
 
 library(dplyr)
@@ -23,7 +23,8 @@ prep_data <- function(path, outcome = c("richness", "abundance"), mines_path) {
   t <- readxl::read_excel(path) %>%
     left_join(readxl::read_excel(mines_path)) %>%
     as_tibble() %>%
-    mutate(across(where(is.character), ~ na_if(.x, "NA")))
+    mutate(across(where(is.character), ~ na_if(.x, "NA"))) %>%
+    filter(!(Zero_disturbed == "yes" & Zero_control == "yes"))
 
   if (outcome == "abundance" && "binomial_name" %in% names(t)) {
     t$genus <- sapply(strsplit(t$binomial_name, " "), function(x) x[1])
@@ -32,7 +33,7 @@ prep_data <- function(path, outcome = c("richness", "abundance"), mines_path) {
 
   t$taxo_group_realm <- paste(t$realm, t$taxo_group, sep = "_")
 
-  # Remove non-numeric characters (e.g. '<', '>') from 'distance' column
+  # Remove non-numeric characters (e.g. '<', '>') from distance field
   t$distance_disturbed_in_meters <- as.numeric(
     gsub("[^0-9.]", "", t$distance_disturbed_in_meters)
   )
@@ -50,6 +51,9 @@ prep_data <- function(path, outcome = c("richness", "abundance"), mines_path) {
 
   t$RR     <- t$R_disturbed / t$R_control
   t$RR_log <- log(t$RR)
+
+  t <- t %>% filter(is.finite(RR_log))
+  t
 }
 
 
@@ -77,6 +81,11 @@ impute_within_group <- function(tab, var, type, grouping_var,
     
     if (method == "Median") {
       x[[var_x]][is.na(x[[var_x]])] <- median(x[[var_x]], na.rm = TRUE)
+      
+    } else if (method == "StudyMedian") {
+      # median of study-level medians, so studies with many records don't dominate
+      s_med <- tapply(x[[var_x]], x$Study_ID, median, na.rm = TRUE)
+      x[[var_x]][is.na(x[[var_x]])] <- median(s_med[is.finite(s_med)])
       
     } else if (method == "Bracken") {
       x <- metagear::impute_SD(
@@ -111,25 +120,26 @@ impute_within_group <- function(tab, var, type, grouping_var,
 }
 
 
-## Impute missing SDs and sample sizes separately within each realm.
+# Impute missing SDs and sample sizes separately within each realm.
+#
 # Available SD imputation methods (set method_SD in the analysis script):
 #   "Bracken"  – CV-based from complete cases (recommended, minimises bias;
 #                Bracken 1992; Lajeunesse 2016)
 #   "Median"   – simple within-realm median
 #   "HotDeck"  – random draw from observed values in the same realm
 #   "Poisson"  – sqrt(mean) approximation
-imp_by_realm <- function(t, method_SD = "Bracken") {
+imp_by_realm <- function(t, method_SD = "Bracken", method_N = "Median") {
   t$imputed_N_disturbed  <- "no"
   t$imputed_N_control    <- "no"
   t$imputed_SD_disturbed <- "no"
   t$imputed_SD_control   <- "no"
   
-  t <- impute_within_group(t, "N",  "disturbed", "realm", method = "Median")
-  t <- impute_within_group(t, "N",  "control",   "realm", method = "Median")
+  t <- impute_within_group(t, "N",  "disturbed", "realm", method = method_N)
+  t <- impute_within_group(t, "N",  "control",   "realm", method = method_N)
   t <- impute_within_group(t, "SD", "disturbed", "realm", method = method_SD)
   t <- impute_within_group(t, "SD", "control",   "realm", method = method_SD)
   
-  # Stop if any values are still missing after imputation
+  # Hard stop if any values are still missing after imputation
   cols_to_check <- c("SD_disturbed", "SD_control", "N_disturbed", "N_control")
   for (col in cols_to_check) {
     n_missing <- sum(is.na(t[[col]]))
@@ -149,7 +159,7 @@ imp_by_realm <- function(t, method_SD = "Bracken") {
 ## Sampling variance ----
 ##============================================================================##
 
-# Set sampling variance 
+# Set per-record sampling variance 
 # When weighted = FALSE every record receives variance = 1 (unweighted analysis).
 set_sampling_variance <- function(t, weighted = TRUE) {
   if (weighted) {
@@ -166,7 +176,8 @@ set_sampling_variance <- function(t, weighted = TRUE) {
 ##============================================================================##
 ## Variance-covariance matrix ----
 ##============================================================================##
-# Ensure a matrix is positive-definite. If not, compute the nearest PD matrix.
+
+# Ensure a matrix is positive-definite; if not, compute the nearest PD matrix.
 # Adapted from https://github.com/anabenlop/Island_Rule/blob/master/Scripts/000_Functions.R
 PDfunc <- function(m) {
   if (corpcor::is.positive.definite(m)) {
@@ -177,14 +188,15 @@ PDfunc <- function(m) {
 }
 
 
-# Build the block-diagonal sampling-variance–covariance matrix for a modelling subset.
+# Build the block-diagonal sampling-variance–covariance matrix for a
+# modelling subset.
 #
 # Diagonal elements  : per-effect sampling variances.
 # Off-diagonal elements: shared-control covariance for effects that share the
-# same Control_ID within the subset (= SD_control^2 / (N_control * R_control^2))
+#   same Control_ID within the subset (= SD_control^2 / (N_control * R_control^2)).
 #
 # When use_vcov = FALSE an identity matrix is returned, effectively treating
-# all effects as independent
+# all effects as independent (useful for a no-VCV sensitivity run).
 #
 # Adapted from https://github.com/anabenlop/Island_Rule/blob/master/Scripts/000_Functions.R
 build_vcov <- function(df,
@@ -259,7 +271,7 @@ fit_rma_mv <- function(df, formula, random_spec, use_vcov = TRUE) {
 }
 
 
-# Extract a tidy summary row from a fitted rma.mv object
+# Extract a tidy summary row from a fitted rma.mv object.
 summarise_fit <- function(fit) {
   if (is.null(fit)) return(NULL)
   df_used <- attr(fit, "._df_used")
@@ -275,9 +287,9 @@ summarise_fit <- function(fit) {
     ci_upper  = fit$ci.ub,
     pval      = round(fit$pval, 3),
     QM        = round(fit$QM, 3),
-    QM_pval   = fit$QMp,
+    QM_pval   = round(fit$QMp, 3),
     QE        = round(fit$QE, 0),
-    QE_pval   = fit$QEp,
+    QE_pval   = round(fit$QEp, 3),
     I2        = 100 * fit$sigma2[1] /
       (fit$sigma2[1] + mean(df_used$SamplingVariance, na.rm = TRUE)),
     stringsAsFactors = FALSE
@@ -293,7 +305,10 @@ dir_make <- function(path) {
   normalizePath(path, mustWork = FALSE)
 }
 
-# Derive the results sub-folder name from the analysis settings
+
+# Derive the results sub-folder name from the analysis settings.
+# weighted = TRUE  + method_SD → e.g. "Bracken"
+# weighted = FALSE             → "unweighted"
 run_label <- function(weighted, method_SD) {
   if (!weighted) "unweighted" else method_SD
 }
@@ -417,7 +432,7 @@ add_geary_flags <- function(df, threshold = 3) {
 }
 
 
-# --- Fit sensitivity models ---
+# --- Fit sensitivity models across all strata and return a tidy summary ---
 fit_all_strata_robust <- function(df, level, random_spec,
                                   use_vcov = TRUE, min_k = 1) {
   strata <- unique(df[[level]])
@@ -615,9 +630,9 @@ fit_taxo_moderator <- function(df, realm, random_spec,
   
   QM   <- round(fit_int$QM,  3)
   QMdf <- fit_int$m
-  QMp  <- fit_int$QMp
+  QMp  <- round(fit_int$QMp, 3)
   QE   <- round(fit_int$QE,  0)
-  QEp  <- fit_int$QEp
+  QEp  <- round(fit_int$QEp, 3)
   
   # --- fit WITHOUT intercept to get per-level mean estimates ---
   fit_noint <- fit_rma_mv(dd, formula = RR_log ~ 0 + taxo_group,
@@ -627,7 +642,7 @@ fit_taxo_moderator <- function(df, realm, random_spec,
   coefs    <- as.numeric(fit_noint$b)
   se_coefs <- sqrt(diag(fit_noint$vb))
   zvals    <- coefs / se_coefs
-  pvals <- 2 * pnorm(-abs(zvals))
+  pvals    <- round(2 * pnorm(-abs(zvals)), 3)
   
   means <- data.frame(
     taxo_group       = lvls,
@@ -667,11 +682,11 @@ fit_taxo_moderator <- function(df, realm, random_spec,
         delta_log_RR = round(delta, 4),
         se           = round(se_d,  4),
         z            = round(zval,  3),
-        pval = 2 * pnorm(-abs(zval)),
+        pval         = round(2 * pnorm(-abs(zval)), 3),
         stringsAsFactors = FALSE
       )
     }))
-    contrasts_df$pval_holm <- p.adjust(contrasts_df$pval, method = "holm")
+    contrasts_df$pval_holm <- round(p.adjust(contrasts_df$pval, method = "holm"), 3)
   }
   
   list(model_int   = fit_int,
@@ -686,7 +701,8 @@ fit_taxo_moderator <- function(df, realm, random_spec,
        realm       = realm)
 }
 
-# Forest plot of marginal means per taxo_group from the moderator model
+# Forest plot of marginal means per taxo_group from the moderator model.
+# One plot per realm, QM p-value annotated.
 save_taxo_moderator_plot <- function(means_df, out_dir, outcome_name) {
   cap_first <- function(x) paste0(toupper(substr(x, 1, 1)), substr(x, 2, nchar(x)))
   
@@ -769,6 +785,8 @@ fit_realm_moderator <- function(df, random_spec,
   
   if (length(lvls) < 2) return(NULL)
   
+  # Build V (same logic as fit_rma_mv, done inline because struct="DIAG"
+  # with "~ realm | Study_Site_ID" can't go through that wrapper)
   if (!use_vcov || all(dd$SamplingVariance == 1)) {
     dd2 <- dd[is.finite(dd$SamplingVariance), , drop = FALSE]
     V   <- dd2$SamplingVariance
@@ -779,6 +797,11 @@ fit_realm_moderator <- function(df, random_spec,
   }
   if (nrow(dd2) == 0L) return(NULL)
   
+  # realm as INNER factor, Study_Site_ID as OUTER grouping, struct="DIAG"
+  # lets tau2 differ by realm instead of forcing one shared variance.
+  # Note: metafor's "~ inner | outer" does NOT accept a nested outer1/outer2
+  # term, so we use the flat Study_Site_ID (Study_ID + Mine_ID combined)
+  # instead of Study_ID/Mine_ID here.
   fit_int <- try(
     metafor::rma.mv(RR_log ~ realm, V = V, data = dd2,
                     random = ~ realm | Study_Site_ID,
@@ -794,9 +817,9 @@ fit_realm_moderator <- function(df, random_spec,
   
   QM   <- round(fit_int$QM,  3)
   QMdf <- fit_int$m
-  QMp  <- fit_int$QMp
+  QMp  <- round(fit_int$QMp, 3)
   QE   <- round(fit_int$QE,  0)
-  QEp  <- fit_int$QEp
+  QEp  <- round(fit_int$QEp, 3)
   
   fit_noint <- try(
     metafor::rma.mv(RR_log ~ 0 + realm, V = V, data = dd2,
@@ -811,6 +834,7 @@ fit_realm_moderator <- function(df, random_spec,
     return(NULL)
   }
   
+  # Match coefficients to realm levels by NAME, not position
   coef_names  <- rownames(fit_noint$b)
   coef_levels <- sub("^realm", "", coef_names)
   match_idx   <- match(lvls, coef_levels)
@@ -831,7 +855,7 @@ fit_realm_moderator <- function(df, random_spec,
   
   coefs    <- as.numeric(fit_noint$b)[match_idx]
   se_coefs <- sqrt(diag(fit_noint$vb))[match_idx]
-  pvals    <- 2 * pnorm(-abs(coefs / se_coefs))
+  pvals    <- round(2 * pnorm(-abs(coefs / se_coefs)), 3)
   
   means <- data.frame(
     realm            = lvls,
@@ -857,7 +881,7 @@ fit_realm_moderator <- function(df, random_spec,
     contrast_df <- data.frame(
       group1 = lvls[1], group2 = lvls[2],
       delta_log_RR = round(delta, 4), se = round(se_d, 4),
-      z = round(zval, 3), pval = 2 * pnorm(-abs(zval)), 3,
+      z = round(zval, 3), pval = round(2 * pnorm(-abs(zval)), 3),
       stringsAsFactors = FALSE
     )
   }
@@ -895,9 +919,9 @@ fit_material_moderator <- function(df, stratum_col, stratum_val, random_spec,
   
   QM   <- round(fit_int$QM,  3)
   QMdf <- fit_int$m
-  QMp  <- fit_int$QMp
+  QMp  <- round(fit_int$QMp, 3)
   QE   <- round(fit_int$QE,  0)
-  QEp  <- fit_int$QEp
+  QEp  <- round(fit_int$QEp, 3)
   
   # --- fit WITHOUT intercept to get per-level mean estimates ---
   fit_noint <- fit_rma_mv(dd, formula = RR_log ~ 0 + material_group,
@@ -907,7 +931,7 @@ fit_material_moderator <- function(df, stratum_col, stratum_val, random_spec,
   coefs    <- as.numeric(fit_noint$b)
   se_coefs <- sqrt(diag(fit_noint$vb))
   zvals    <- coefs / se_coefs
-  pvals    <- 2 * pnorm(-abs(zvals))
+  pvals    <- round(2 * pnorm(-abs(zvals)), 3)
   
   means <- data.frame(
     material_group   = lvls,
@@ -948,13 +972,13 @@ fit_material_moderator <- function(df, stratum_col, stratum_val, random_spec,
         delta_log_RR = round(delta, 4),
         se           = round(se_d,  4),
         z            = round(zval,  3),
-        pval         = 2 * pnorm(-abs(zval)),
+        pval         = round(2 * pnorm(-abs(zval)), 3),
         stratum      = stratum_val,
         stratum_col  = stratum_col,
         stringsAsFactors = FALSE
       )
     }))
-    contrasts_df$pval_holm <- p.adjust(contrasts_df$pval, method = "holm")
+    contrasts_df$pval_holm <- round(p.adjust(contrasts_df$pval, method = "holm"), 3)
   }
   
   list(model_int   = fit_int,
@@ -1041,6 +1065,9 @@ save_material_moderator_plot <- function(means_df, out_dir, outcome_name) {
 ##============================================================================##
 ## Trait moderator models ----
 ##============================================================================##
+
+### Univariate trait moderator ----
+# Fits one model per trait on a pre-filtered dataset (freshwater invertebrates)
 fit_trait_univariate <- function(df, trait, random_spec,
                                  use_vcov     = TRUE,
                                  qm_threshold = 0.1) {
@@ -1059,9 +1086,9 @@ fit_trait_univariate <- function(df, trait, random_spec,
   
   QM   <- round(fit_int$QM,  3)
   QMdf <- fit_int$m
-  QMp  <- fit_int$QMp
+  QMp  <- round(fit_int$QMp, 3)
   QE   <- round(fit_int$QE,  0)
-  QEp  <- fit_int$QEp
+  QEp  <- round(fit_int$QEp, 3)
   
   fit_noint <- fit_rma_mv(dd, formula = fml_noint,
                           random_spec = random_spec, use_vcov = use_vcov)
@@ -1070,7 +1097,7 @@ fit_trait_univariate <- function(df, trait, random_spec,
   coefs    <- as.numeric(fit_noint$b)
   se_coefs <- sqrt(diag(fit_noint$vb))
   zvals    <- coefs / se_coefs
-  pvals    <- 2 * pnorm(-abs(zvals))
+  pvals    <- round(2 * pnorm(-abs(zvals)), 3)
   
   means <- data.frame(
     trait            = trait,
@@ -1110,11 +1137,11 @@ fit_trait_univariate <- function(df, trait, random_spec,
         delta_log_RR = round(delta, 4),
         se           = round(se_d,  4),
         z            = round(zval,  3),
-        pval         = 2 * pnorm(-abs(zval)), 
+        pval         = round(2 * pnorm(-abs(zval)), 3),
         stringsAsFactors = FALSE
       )
     }))
-    contrasts_df$pval_holm <- p.adjust(contrasts_df$pval, method = "holm")
+    contrasts_df$pval_holm <- round(p.adjust(contrasts_df$pval, method = "holm"), 3)
   }
   
   list(model_int   = fit_int,
@@ -1129,6 +1156,192 @@ fit_trait_univariate <- function(df, trait, random_spec,
        trait       = trait)
 }
 
+### Joint trait moderator ----
+# Fits a single model with multiple traits as fixed effects simultaneously
+# so that each trait coefficient is estimated controlling for the others
+
+fit_trait_joint <- function(df, traits, model_name, random_spec,
+                            use_vcov = TRUE) {
+  
+  dd <- df
+  for (tr in traits) {
+    dd <- dd[!is.na(dd[[tr]]), ]
+    dd[[tr]] <- droplevels(as.factor(dd[[tr]]))
+    if (length(levels(dd[[tr]])) < 2) {
+      message("  Dropping trait '", tr, "' — fewer than 2 levels after filtering.")
+      traits <- setdiff(traits, tr)
+    }
+  }
+  if (length(traits) == 0 || nrow(dd) == 0) return(NULL)
+  
+  fml <- as.formula(paste("RR_log ~", paste(traits, collapse = " + ")))
+  
+  fit <- fit_rma_mv(dd, formula = fml,
+                    random_spec = random_spec, use_vcov = use_vcov)
+  if (is.null(fit)) return(NULL)
+  
+  QM   <- round(fit$QM,  3)
+  QMdf <- fit$m
+  QMp  <- round(fit$QMp, 3)
+  QE   <- round(fit$QE,  0)
+  QEp  <- round(fit$QEp, 3)
+  
+  coefs    <- as.numeric(fit$b)
+  se_coefs <- sqrt(diag(fit$vb))
+  zvals    <- coefs / se_coefs
+  pvals    <- round(2 * pnorm(-abs(zvals)), 3)
+  coef_names <- rownames(fit$b)
+  
+  coef_table <- data.frame(
+    model_name       = model_name,
+    term             = coef_names,
+    log_RR           = coefs,
+    ci_lower         = coefs - 1.96 * se_coefs,
+    ci_upper         = coefs + 1.96 * se_coefs,
+    pval             = pvals,
+    QM               = QM,
+    QM_df            = QMdf,
+    QM_pval          = QMp,
+    QE               = QE,
+    QE_pval          = QEp,
+    pct_change       = round((exp(coefs) - 1) * 100, 1),
+    pct_change_lower = round((exp(coefs - 1.96 * se_coefs) - 1) * 100, 1),
+    pct_change_upper = round((exp(coefs + 1.96 * se_coefs) - 1) * 100, 1),
+    stringsAsFactors = FALSE
+  )
+  
+  list(model      = fit,
+       coef_table = coef_table,
+       QM         = QM,
+       QM_df      = QMdf,
+       QM_pval    = QMp,
+       QE         = QE,
+       QE_pval    = QEp,
+       model_name = model_name,
+       traits     = traits)
+}
+
+### Forest plots ----
+save_trait_univariate_plot <- function(means_df, out_dir, outcome_name) {
+  cap_first <- function(x) paste0(toupper(substr(x, 1, 1)), substr(x, 2, nchar(x)))
+  
+  means_df <- means_df %>%
+    dplyr::filter(!is.na(log_RR)) %>%
+    dplyr::mutate(
+      label_p  = ifelse(pval < 0.01, "p < 0.01",
+                        paste0("p = ", formatC(pval, format = "f", digits = 2))),
+      label_QM = paste0("QM p = ", formatC(QM_pval, format = "f", digits = 3)),
+      y_label  = paste0(level, " (k=", k, ")")
+    )
+  
+  for (tr in unique(means_df$trait)) {
+    df_tr    <- dplyr::filter(means_df, trait == tr)
+    qm_label <- unique(df_tr$label_QM)
+    
+    p1 <- ggplot2::ggplot(df_tr,
+                          ggplot2::aes(y = y_label, x = log_RR,
+                                       xmin = ci_lower, xmax = ci_upper)) +
+      ggplot2::theme_bw(base_size = 22) +
+      ggplot2::geom_vline(xintercept = 0, lty = 2,
+                          colour = "grey60", linewidth = 1.2) +
+      ggplot2::geom_errorbarh(height = 0, linewidth = 1.2) +
+      ggplot2::geom_point(size = 4) +
+      ggplot2::geom_text(ggplot2::aes(label = label_p),
+                         vjust = -0.8, size = 4.5, colour = "black") +
+      ggplot2::annotate("text", x = Inf, y = Inf,
+                        label = qm_label, hjust = 1.1, vjust = 1.5,
+                        size = 5, fontface = "italic") +
+      ggplot2::labs(x = "lnRR", y = NULL, title = tr) +
+      ggplot2::theme(axis.title.y = ggplot2::element_blank())
+    
+    ggplot2::ggsave(
+      file.path(out_dir, paste0(outcome_name, "_", tr, "_trait_univariate_lnRR.jpg")),
+      p1, width = 180, height = 120, units = "mm", dpi = 300)
+    
+    p2 <- ggplot2::ggplot(df_tr,
+                          ggplot2::aes(y = y_label, x = pct_change,
+                                       xmin = pct_change_lower,
+                                       xmax = pct_change_upper)) +
+      ggplot2::theme_bw(base_size = 22) +
+      ggplot2::geom_vline(xintercept = 0, lty = 2,
+                          colour = "grey60", linewidth = 1.2) +
+      ggplot2::geom_errorbarh(height = 0, linewidth = 1.2) +
+      ggplot2::geom_point(size = 4) +
+      ggplot2::geom_text(ggplot2::aes(label = label_p),
+                         vjust = -0.8, size = 4.5, colour = "black") +
+      ggplot2::annotate("text", x = Inf, y = Inf,
+                        label = qm_label, hjust = 1.1, vjust = 1.5,
+                        size = 5, fontface = "italic") +
+      ggplot2::labs(x = "\u0394 (%)", y = NULL, title = tr) +
+      ggplot2::theme(axis.title.y = ggplot2::element_blank())
+    
+    ggplot2::ggsave(
+      file.path(out_dir, paste0(outcome_name, "_", tr, "_trait_univariate_pct.jpg")),
+      p2, width = 180, height = 120, units = "mm", dpi = 300)
+  }
+}
+
+save_trait_joint_plot <- function(coef_df, out_dir, outcome_name) {
+  
+  coef_df <- coef_df %>%
+    dplyr::filter(!is.na(log_RR),
+                  term != "intrcpt") %>%
+    dplyr::mutate(
+      label_p  = ifelse(pval < 0.01, "p < 0.01",
+                        paste0("p = ", formatC(pval, format = "f", digits = 2))),
+      label_QM = paste0("QM p = ", formatC(QM_pval, format = "f", digits = 3))
+    )
+  
+  for (mn in unique(coef_df$model_name)) {
+    df_m     <- dplyr::filter(coef_df, model_name == mn)
+    qm_label <- unique(df_m$label_QM)
+    
+    p1 <- ggplot2::ggplot(df_m,
+                          ggplot2::aes(y = term, x = log_RR,
+                                       xmin = ci_lower, xmax = ci_upper)) +
+      ggplot2::theme_bw(base_size = 22) +
+      ggplot2::geom_vline(xintercept = 0, lty = 2,
+                          colour = "grey60", linewidth = 1.2) +
+      ggplot2::geom_errorbarh(height = 0, linewidth = 1.2) +
+      ggplot2::geom_point(size = 4) +
+      ggplot2::geom_text(ggplot2::aes(label = label_p),
+                         vjust = -0.8, size = 4.5, colour = "black") +
+      ggplot2::annotate("text", x = Inf, y = Inf,
+                        label = qm_label, hjust = 1.1, vjust = 1.5,
+                        size = 5, fontface = "italic") +
+      ggplot2::labs(x = "lnRR", y = NULL, title = mn) +
+      ggplot2::theme(axis.title.y = ggplot2::element_blank())
+    
+    ggplot2::ggsave(
+      file.path(out_dir, paste0(outcome_name, "_", mn, "_trait_joint_lnRR.jpg")),
+      p1, width = 180, height = 120, units = "mm", dpi = 300)
+    
+    p2 <- ggplot2::ggplot(df_m,
+                          ggplot2::aes(y = term, x = pct_change,
+                                       xmin = pct_change_lower,
+                                       xmax = pct_change_upper)) +
+      ggplot2::theme_bw(base_size = 22) +
+      ggplot2::geom_vline(xintercept = 0, lty = 2,
+                          colour = "grey60", linewidth = 1.2) +
+      ggplot2::geom_errorbarh(height = 0, linewidth = 1.2) +
+      ggplot2::geom_point(size = 4) +
+      ggplot2::geom_text(ggplot2::aes(label = label_p),
+                         vjust = -0.8, size = 4.5, colour = "black") +
+      ggplot2::annotate("text", x = Inf, y = Inf,
+                        label = qm_label, hjust = 1.1, vjust = 1.5,
+                        size = 5, fontface = "italic") +
+      ggplot2::labs(x = "\u0394 (%)", y = NULL, title = mn) +
+      ggplot2::theme(axis.title.y = ggplot2::element_blank())
+    
+    ggplot2::ggsave(
+      file.path(out_dir, paste0(outcome_name, "_", mn, "_trait_joint_pct.jpg")),
+      p2, width = 180, height = 120, units = "mm", dpi = 300)
+  }
+}
+
+
+
+
 
 ##============================================================================##
 ## Distance moderator models ----
@@ -1138,6 +1351,7 @@ fit_trait_univariate <- function(df, trait, random_spec,
 # Two model forms:
 #   "linear"    : RR_log ~ log_dist1
 #   "quadratic" : RR_log ~ log_dist1 + log_dist1^2
+# Term names derived from the fitted model to handle dropped predictors.
 fit_distance_moderator <- function(df,
                                    stratum_col,
                                    stratum_val,
@@ -1167,7 +1381,7 @@ fit_distance_moderator <- function(df,
   b    <- as.numeric(fit$b)
   se   <- sqrt(diag(fit$vb))
   z    <- b / se
-  p    <- 2 * pnorm(-abs(z))
+  p    <- round(2 * pnorm(-abs(z)), 4)
   trms <- rownames(fit$b)
   trms[trms == "intrcpt"] <- "intercept"
   
@@ -1184,15 +1398,20 @@ fit_distance_moderator <- function(df,
     n_studies    = length(unique(dd$Study_ID)),
     QM           = round(fit$QM,  3),
     QM_df        = fit$m,
-    QM_pval      = fit$QMp, 
+    QM_pval      = round(fit$QMp, 4),
     QE           = round(fit$QE,  0),
-    QE_pval      = fit$QEp, 
+    QE_pval      = round(fit$QEp, 4),
     stringsAsFactors = FALSE
   )
 }
 
 
-# Realm-level distance plot: 
+# Realm-level distance plot: both realms on one panel.
+# x-axis: distance in km, linear scale starting at 0, ending at global max.
+# Regression lines extended over full x range regardless of each realm's data.
+# Ribbon = 95% CI from predict.rma. Points sized by weight.
+# Dashed vertical line at zero crossing per realm (if any).
+# QM annotation outside the plot on the right, in realm colour.
 plot_distance_realm <- function(model_list,
                                 df_sub,
                                 out_path,
@@ -1204,6 +1423,7 @@ plot_distance_realm <- function(model_list,
   pal       <- c(terrestrial = "#1b9e77", freshwater = "#7570b3")
   cap_first <- function(x) paste0(toupper(substr(x, 1, 1)), substr(x, 2, nchar(x)))
   
+  # Global x range across ALL distance data
   global_max_km <- max(df_sub$distance_disturbed_in_meters, na.rm = TRUE) / 1000
   dist_seq_m    <- seq(0, max(df_sub$distance_disturbed_in_meters, na.rm = TRUE),
                        length.out = n_grid)
@@ -1353,7 +1573,9 @@ plot_distance_realm <- function(model_list,
 }
 
 
-# taxo_group_realm-level distance plot
+# taxo_group_realm-level distance plot.
+# Two figures: terrestrial groups / freshwater groups.
+# Same logic as realm plot: global x range, annotations outside on the right.
 plot_distance_taxo <- function(model_list,
                                df_sub,
                                out_dir,
@@ -1548,6 +1770,7 @@ egger_test_mv <- function(fit, random_spec, use_vcov = TRUE) {
   
   df_used$sqrt_inv_n_tilda <- sqrt(df_used$inv_n_tilda)
   
+  # Remove observations with missing/invalid sample sizes
   df_used <- df_used[
     is.finite(df_used$RR_log) &
       is.finite(df_used$sqrt_inv_n_tilda) &
@@ -1587,7 +1810,7 @@ egger_test_mv <- function(fit, random_spec, use_vcov = TRUE) {
     estimate = round(as.numeric(egger_fit$b[slope_idx]), 4),
     ci_lower = round(as.numeric(egger_fit$ci.lb[slope_idx]), 4),
     ci_upper = round(as.numeric(egger_fit$ci.ub[slope_idx]), 4),
-    pval     = as.numeric(egger_fit$pval[slope_idx]), 
+    pval     = round(as.numeric(egger_fit$pval[slope_idx]), 4),
     stringsAsFactors = FALSE
   )
 }
