@@ -2,20 +2,21 @@
 ## 01_richness.R
 ## Random-effects meta-analysis for species RICHNESS
 ##============================================================================##
+setwd("C:/Users/maria/OneDrive - Universiteit Leiden/PhD projects/Meta-analysis/minbio_metanalysis_mp/")
 
-source("00_functions.R")
+source("./R/Final/00_functions.R")
 
 ##============================================================================##
 ## Settings ----
 ##============================================================================##
 
-# Input files
+# --- Input files ---
 FILES <- list(
-  richness = "data/Richness.xlsx",
-  mines    = "data/Mines.xlsx"
+  richness = "data/Jun25/Richness.xlsx",
+  mines    = "data/Jun25/Mines.xlsx"
 )
 
-# Analysis mode
+# --- Analysis mode ---
 WEIGHTED   <- TRUE          # FALSE => unweighted
 
 METHOD_SD  <- "Bracken"     # SD imputation method (only used when WEIGHTED = TRUE)
@@ -25,23 +26,34 @@ METHOD_SD  <- "Bracken"     # SD imputation method (only used when WEIGHTED = TR
 #   "HotDeck"  – random draw from observed values
 #   "Poisson"  – sqrt(mean) approximation
 
-# Variance-covariance matrix
+# --- Sensitivity: records with missing sample size ---
+SENS_N <- "none"
+# Options:
+#   "none"          – main analysis
+#   "drop_missingN" – exclude records with missing N 
+#   "studymedianN"  – impute N with median of study-level medians
+
+# --- Variance-covariance matrix ---
 USE_VCOV   <- TRUE          # TRUE  => shared-control VCV matrix
                             # FALSE => sampling variance vector only
 
-# Random effects structure
+# --- Random effects structure ---
 RANDOM_SPEC <- list(~ 1 | Study_ID / Mine_ID)
 RE_LABEL    <- if (USE_VCOV) "Study_Mine_VCV" else "Study_Mine_noVCV"
 
-# Grouping levels at which models are fitted
+# --- Grouping levels at which models are fitted ---
 LEVELS <- c("realm", "taxo_group_realm")
 
-# Low-k flag threshold for cautious interpretation
+# --- Low-k flag threshold ---
+# Models are fitted for all strata regardless of k. Strata with few effect
+# sizes or few studies are flagged in the results for cautious interpretation
+# rather than excluded outright.
 LOW_K       <- 10   # flag if k < LOW_K
 LOW_STUDIES <- 2    # flag if n_studies < LOW_STUDIES
 
-# Output root
+# --- Output root ---
 RUN_DIR <- run_label(WEIGHTED, METHOD_SD)
+if (SENS_N != "none") RUN_DIR <- paste0(RUN_DIR, "_", SENS_N)
 OUTROOT <- file.path("results", "richness", RE_LABEL, RUN_DIR)
 dir_make(OUTROOT)
 
@@ -56,14 +68,17 @@ t0 <- prep_data(FILES$richness, outcome = "richness", mines_path = FILES$mines)
 ##============================================================================##
 ## Impute and set sampling variance ----
 ##============================================================================##
+t0$N_missing <- is.na(t0$N_disturbed) | is.na(t0$N_control)
+message("Records with missing N: ", sum(t0$N_missing))
 
-# Ensure reproducibility of HotDeck imputation
-if (WEIGHTED && METHOD_SD == "HotDeck") set.seed(27)
+if (SENS_N == "drop_missingN") t0 <- dplyr::filter(t0, !N_missing)
+N_METHOD <- if (SENS_N == "studymedianN") "StudyMedian" else "Median"
+
 
 if (!WEIGHTED) {
   t <- set_sampling_variance(t0, weighted = FALSE)
 } else {
-  t <- imp_by_realm(t0, method_SD = METHOD_SD)
+  t <- imp_by_realm(t0, method_SD = METHOD_SD, method_N = N_METHOD)
   t <- set_sampling_variance(t, weighted = TRUE)
 }
 
@@ -78,6 +93,10 @@ save_sampling_variance_diagnostic(OUTROOT, t)
 ##============================================================================##
 ## Fit RE models ----
 ##============================================================================##
+
+# Models are fitted for all strata. Strata with k < LOW_K or n_studies <
+# LOW_STUDIES are flagged in the output rather than excluded, so that results
+# remain complete and readers can judge reliability themselves.
 
 for (level in LEVELS) {
   
@@ -131,7 +150,7 @@ for (level in LEVELS) {
   
   n_flagged <- sum(results_df$low_k, na.rm = TRUE)
   if (n_flagged > 0)
-    message("  Note: ", n_flagged, " stratum/strata flagged as low-k -> interpret with caution.")
+    message("  Note: ", n_flagged, " stratum/strata flagged as low-k — interpret with caution.")
   
   message("  Saved: ", out_dir)
 }
@@ -299,7 +318,7 @@ saveRDS(mat_results,
 ## Distance moderator ----
 ##============================================================================##
 # Meta-regression of lnRR on log(distance_disturbed_in_meters + 1).
-# log(dist + 1) retains zero-distance records. Only NAs excluded.
+# log(dist + 1) retains zero-distance records; only NAs excluded.
 # Two model forms fitted for BOTH realm and taxo_group_realm levels:
 #   "linear"    : RR_log ~ log_dist1
 #   "quadratic" : RR_log ~ log_dist1 + log_dist1^2
@@ -449,6 +468,7 @@ for (mform in c("linear", "quadratic")) {
     )
   }
   
+  ## ---- Save combined summary CSV for this model form ----
   if (length(dist_summary_list) > 0) {
     dist_all <- dplyr::bind_rows(dist_summary_list)
     readr::write_csv(dist_all,
@@ -466,7 +486,8 @@ for (mform in c("linear", "quadratic")) {
 ## Publication bias: Egger's test + funnel plots ----
 ##============================================================================##
 
-for (level in LEVELS) {
+for (level in "realm") {
+#  for (level in LEVELS) {
     
     out_dir    <- file.path(OUTROOT, level)
     model_path <- file.path(
