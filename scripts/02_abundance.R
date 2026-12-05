@@ -2,21 +2,22 @@
 ## 02_abundance.R
 ## Random-effects meta-analysis for species ABUNDANCE
 ##============================================================================##
+setwd("C:/Users/maria/OneDrive - Universiteit Leiden/PhD projects/Meta-analysis/minbio_metanalysis_mp/")
 
-source("00_functions.R")
+source("./R/Final/00_functions.R")
 
 
 ##============================================================================##
 ## Settings ----
 ##============================================================================##
 
-# Input files
+# --- Input files ---
 FILES <- list(
-  abundance = "data/Abundance.xlsx",
-  mines     = "data/Mines.xlsx"
+  abundance = "data/Jun25/Abundance.xlsx",
+  mines     = "data/Jun25/Mines.xlsx"
 )
 
-# Analysis mode
+# --- Analysis mode ---
 WEIGHTED  <- TRUE           # FALSE => unweighted
 
 METHOD_SD <- "Bracken"      # SD imputation method (only used when WEIGHTED = TRUE)
@@ -26,11 +27,19 @@ METHOD_SD <- "Bracken"      # SD imputation method (only used when WEIGHTED = TR
 #   "HotDeck"  – random draw from observed values
 #   "Poisson"  – sqrt(mean) approximation
 
-# Variance-covariance matrix
+# --- Sensitivity: records with missing sample size ---
+SENS_N <- "none"
+# Options:
+#   "none"          – main analysis
+#   "drop_missingN" – exclude records with missing N 
+#   "studymedianN"  – impute N with median of study-level medians
+
+
+# --- Variance-covariance matrix ---
 USE_VCOV  <- TRUE           # TRUE  => shared-control VCV matrix
                             # FALSE => sampling variance vector only
 
-# Random effects structure
+# --- Random effects structure ---
 # Uncomment ONE candidate. The output folder is named automatically from
 # RE_LABEL so results from different structures are kept separate.
 #
@@ -46,20 +55,25 @@ USE_VCOV  <- TRUE           # TRUE  => shared-control VCV matrix
 RANDOM_SPEC <- list(~ 1 | Study_ID / Mine_ID, ~ 1 | binomial_name)
 RE_LABEL    <- "Study_Mine_Binomial"
 
+# # 4: study/mine + genus/species
+# RANDOM_SPEC <- list(~ 1 | Study_ID / Mine_ID, ~ 1 | genus / binomial_name)
+# RE_LABEL    <- "Study_Mine_Genus_Species"
 
-
-# Append VCV status to folder name automatically
+# --- Append VCV status to folder name automatically ---
 RE_LABEL <- paste0(RE_LABEL, if (USE_VCOV) "_VCV" else "_noVCV")
 
-# Grouping levels at which models are fitted
+# --- Grouping levels at which models are fitted ---
 LEVELS <- c("realm", "taxo_group_realm")
 
-# Low-k flag threshold for cautious interpretation 
+# --- Low-k flag threshold ---
+# Models are fitted for all strata. Strata below these thresholds are flagged
+# in the output for cautious interpretation rather than excluded.
 LOW_K       <- 10  # flag if k < LOW_K
 LOW_STUDIES <- 2   # flag if n_studies < LOW_STUDIES
 
-# Output root
+# --- Output root ---
 RUN_DIR <- run_label(WEIGHTED, METHOD_SD)
+if (SENS_N != "none") RUN_DIR <- paste0(RUN_DIR, "_", SENS_N)
 OUTROOT <- file.path("results", "abundance", RE_LABEL, RUN_DIR)
 dir_make(OUTROOT)
 
@@ -74,17 +88,19 @@ t0 <- prep_data(FILES$abundance, outcome = "abundance", mines_path = FILES$mines
 ##============================================================================##
 ## Impute and set sampling variance ----
 ##============================================================================##
+t0$N_missing <- is.na(t0$N_disturbed) | is.na(t0$N_control)
+message("Records with missing N: ", sum(t0$N_missing))
 
-# Ensure reproducibility of HotDeck imputation
-if (WEIGHTED && METHOD_SD == "HotDeck") set.seed(27)
+if (SENS_N == "drop_missingN") t0 <- dplyr::filter(t0, !N_missing)
+N_METHOD <- if (SENS_N == "studymedianN") "StudyMedian" else "Median"
+
 
 if (!WEIGHTED) {
   t <- set_sampling_variance(t0, weighted = FALSE)
 } else {
-  t <- imp_by_realm(t0, method_SD = METHOD_SD)
+  t <- imp_by_realm(t0, method_SD = METHOD_SD, method_N = N_METHOD)
   t <- set_sampling_variance(t, weighted = TRUE)
 }
-
 
 ##============================================================================##
 ## Diagnostics ----
@@ -97,6 +113,10 @@ save_sampling_variance_diagnostic(OUTROOT, t)
 ##============================================================================##
 ## Fit RE models ----
 ##============================================================================##
+
+# Models are fitted for all strata. Strata with k < LOW_K or n_studies <
+# LOW_STUDIES are flagged in the output rather than excluded, so that results
+# remain complete and readers can assess reliability themselves.
 
 for (level in LEVELS) {
   
@@ -171,7 +191,7 @@ for (level in LEVELS) {
   
   n_flagged <- sum(results_df$low_k, na.rm = TRUE)
   if (n_flagged > 0)
-    message("  Note: ", n_flagged, " stratum/strata flagged as low-k -> interpret with caution.")
+    message("  Note: ", n_flagged, " stratum/strata flagged as low-k — interpret with caution.")
   
   message("  Saved: ", out_dir)
 }
@@ -238,6 +258,8 @@ saveRDS(mod_results,
 out_dir_realm <- file.path(OUTROOT, "realm_moderator")
 dir_make(out_dir_realm)
 
+message("Fitting realm moderator (abundance, both realms jointly)")
+
 realm_res <- fit_realm_moderator(t,
                                  random_spec  = RANDOM_SPEC,
                                  use_vcov     = USE_VCOV,
@@ -302,11 +324,11 @@ for (level in LEVELS) {
             "  QE = ", res$QE, "  QEp = ", res$QE_pval)
     
     readr::write_csv(res$means,
-                     file.path(out_dir_mat, paste0("abundance_", level, "_", s, "_material_moderator_means.csv")))
+                     file.path(out_dir_mat, paste0("abundance_", s, "_mat_means.csv")))
     
     if (!is.null(res$contrasts)) {
       readr::write_csv(res$contrasts,
-                       file.path(out_dir_mat, paste0("abundance_", level, "_", s, "_material_moderator_contrasts.csv")))
+                       file.path(out_dir_mat, paste0("abundance_", s, "_mat_contrasts.csv")))
       message("  Pairwise contrasts saved (QM p < 0.1).")
     } else {
       message("  No contrasts (QM p >= 0.1).")
@@ -341,7 +363,7 @@ dir_make(TRAIT_OUT)
 
 ### Load trait database (Poff et al.) ----
 traits_raw <- readxl::read_xls(
-  "data/poffetal_traitmatrix.xls",
+  "data/Traits_invertebrates_poffetal/poffetal_traitmatrix.xls",
   sheet = 2, skip = 1)
 
 traits_db <- traits_raw %>%
@@ -351,7 +373,7 @@ traits_db <- traits_raw %>%
 
 ### Load taxonomic classification file to get family per genus ----
 taxon_class <- readxl::read_excel(
-  "data/abundance_taxonomic_classification.xlsx") %>%
+  "data/taxonomic_classification_abundance_data.xlsx") %>%
   dplyr::select(genus, family) %>%
   dplyr::distinct()
 
@@ -460,6 +482,8 @@ print(cramer_results)
 ##============================================================================##
 ## Trait moderator models ----
 ##============================================================================##
+
+### Univariate models — one per trait ----
 uni_results    <- list()
 uni_means_list <- list()
 
@@ -500,17 +524,48 @@ if (length(uni_means_list) > 0) {
   uni_means_all <- dplyr::bind_rows(uni_means_list)
   readr::write_csv(uni_means_all,
                    file.path(TRAIT_OUT, "abundance_trait_univariate_means_all.csv"))
+  save_trait_univariate_plot(uni_means_all, TRAIT_OUT, "abundance")
+  message("Univariate trait plots saved: ", TRAIT_OUT)
 }
 
 saveRDS(uni_results,
         file.path(TRAIT_OUT, "abundance_trait_univariate_models.rds"))
+
+### Joint model ----
+JOINT_TRAITS <- c("Disp", "Exit", "Drft")
+
+message("Fitting joint trait model (", paste(JOINT_TRAITS, collapse = ", "), ")")
+
+joint_res <- fit_trait_joint(t_traits_matched,
+                             traits      = JOINT_TRAITS,
+                             model_name  = "model_joint",
+                             random_spec = RANDOM_SPEC,
+                             use_vcov    = USE_VCOV)
+
+if (is.null(joint_res)) {
+  message("  Model failed.")
+} else {
+  message("  QM = ", joint_res$QM, "  df = ", joint_res$QM_df,
+          "  p = ", joint_res$QM_pval,
+          "  QE = ", joint_res$QE, "  QEp = ", joint_res$QE_pval)
+  
+  readr::write_csv(joint_res$coef_table,
+                   file.path(TRAIT_OUT, "abundance_model_joint_trait_joint_coefs.csv"))
+  
+  save_trait_joint_plot(joint_res$coef_table, TRAIT_OUT, "abundance")
+  message("Joint trait model plot saved: ", TRAIT_OUT)
+  
+  saveRDS(joint_res,
+          file.path(TRAIT_OUT, "abundance_trait_joint_model.rds"))
+}
+
 
 
 ##============================================================================##
 ## Distance moderator ----
 ##============================================================================##
 # Meta-regression of lnRR on log(distance_disturbed_in_meters + 1).
-# log(dist + 1) retains zero-distance records. Only NAs excluded.
+# log(dist + 1) retains zero-distance records; only NAs excluded.
 # Two model forms fitted for BOTH realm and taxo_group_realm levels:
 #   "linear"    : RR_log ~ log_dist1
 #   "quadratic" : RR_log ~ log_dist1 + log_dist1^2
@@ -676,7 +731,9 @@ for (mform in c("linear", "quadratic")) {
 ## Publication bias: Egger's test + funnel plots ----
 ##============================================================================##
 
-for (level in LEVELS) {
+for (level in "realm") {
+  
+#for (level in LEVELS) {
   
   out_dir    <- file.path(OUTROOT, level)
   model_path <- file.path(
